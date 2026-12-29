@@ -1,0 +1,15 @@
+# Compiled binaries & archives
+*.exe
+*.tar.gz
+*.tgz
+*.zip
+dist/
+sing-box-linux-*
+mihomo-linux-*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

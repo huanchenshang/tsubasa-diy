@@ -1,0 +1,168 @@
+name: Build Tsubasa Cores (sing-box & mihomo)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish compiled binaries to GitHub Releases"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Release tag name"
+        type: string
+        default: "tsubasa-latest"
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CGO_ENABLED: "0"
+  GOTOOLCHAIN: "auto"
+
+jobs:
+  build-sing-box:
+    name: Build sing-box (${{ matrix.goos }}-${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Tidy and build sing-box
+        working-directory: sing-box-testing
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go mod tidy
+          mkdir -p ../dist
+          go build -v -trimpath -ldflags "-s -w" \
+            -tags "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api" \
+            -o ../dist/sing-box-${{ matrix.goos }}-${{ matrix.goarch }} \
+            ./cmd/sing-box
+          chmod +x ../dist/sing-box-${{ matrix.goos }}-${{ matrix.goarch }}
+
+      - name: Upload sing-box artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sing-box-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/sing-box-${{ matrix.goos }}-${{ matrix.goarch }}
+
+  build-mihomo:
+    name: Build mihomo (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            goos: linux
+            goarch: amd64
+            goarm: ""
+            gomips: ""
+          - name: linux-arm64
+            goos: linux
+            goarch: arm64
+            goarm: ""
+            gomips: ""
+          - name: linux-armv7
+            goos: linux
+            goarch: arm
+            goarm: "7"
+            gomips: ""
+          - name: linux-mipsle-softfloat
+            goos: linux
+            goarch: mipsle
+            goarm: ""
+            gomips: softfloat
+          - name: linux-mips-softfloat
+            goos: linux
+            goarch: mips
+            goarm: ""
+            gomips: softfloat
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Tidy and build mihomo
+        working-directory: mihomo-Meta
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          GOMIPS: ${{ matrix.gomips }}
+        run: |
+          go mod tidy
+          mkdir -p ../dist
+          go build -v -trimpath -ldflags "-s -w" \
+            -tags "with_gvisor" \
+            -o ../dist/mihomo-${{ matrix.name }} \
+            .
+          chmod +x ../dist/mihomo-${{ matrix.name }}
+
+      - name: Upload mihomo artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-${{ matrix.name }}
+          path: dist/mihomo-${{ matrix.name }}
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-sing-box, build-mihomo]
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.create_release) || startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > checksums.txt
+          ls -lh
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            echo "name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=tsubasa-latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: "Tsubasa Cores (${{ steps.tag.outputs.name }})"
+          files: release-assets/*
+          fail_on_unmatched_files: true
