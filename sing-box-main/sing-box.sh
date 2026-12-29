@@ -1221,7 +1221,7 @@ change_config() {
       # 已开启 → 关闭订阅
       info "\n $(text 109) "
       # 从旧 nginx.conf 读取 PORT_NGINX（确定文件存在，无需条件判断）
-      PORT_NGINX=$(awk '/listen/{print $2; exit}' ${WORK_DIR}/nginx.conf)
+      PORT_NGINX=$(nginx_listen_port)
       # 联动：若动态订阅已开启，先同步关闭并清理 CGI 进程 / socket / 守护 prestart
       if dynamic_sub_enabled; then
         IS_DYNAMIC_SUB=no_dynamic_sub
@@ -1272,7 +1272,7 @@ change_config() {
     # 动态订阅开关（状态由 nginx.conf 的 FastCGI location 决定）：动态依赖普通订阅，须先开普通订阅。
     ! subscription_enabled && warning " $(text 198) " && return
     # 读取现有 nginx.conf 的反代端口
-    PORT_NGINX=$(awk '/listen/{print $2; exit}' ${WORK_DIR}/nginx.conf)
+    PORT_NGINX=$(nginx_listen_port)
 
     if dynamic_sub_enabled; then
       # 已开启 → 仅关闭动态订阅，普通订阅保持开启；显式保留普通订阅避免被状态探测覆盖。
@@ -2673,10 +2673,10 @@ nginx_pid() {
   ps -eo pid,args | awk -v d="$WORK_DIR" '$0~(d"/nginx.conf") && /nginx: master process/{print $1;exit}'
 }
 
-# 读取 nginx.conf 的 IPv4 监听端口（ipv6 行 listen [::]:PORT 天然不匹配该 pattern）
+# 读取 nginx.conf 的监听端口（兼容 listen 8452; / listen 127.0.0.1:8452; / listen [::]:8452; 等格式）
 nginx_listen_port() {
   local CONF="${1:-${WORK_DIR}/nginx.conf}"
-  [ -s "$CONF" ] && awk '/listen[[:space:]]+[0-9]+[[:space:]]*;/{gsub(/;/,"",$2); print $2; exit}' "$CONF"
+  [ -s "$CONF" ] && awk '/^[[:space:]]*listen[[:space:]]+/{p=$2; sub(/;$/, "", p); sub(/^.*:/, "", p); if (p ~ /^[0-9]+$/) { print p; exit }}' "$CONF"
 }
 
 nginx_stop() {
@@ -3277,7 +3277,7 @@ apply_ports_post() {
   # nginx 反代端口同步：nginx.conf 存在则重建并热加载（proxy_pass 必须跟随 WS 端口变化，
   # 不依赖 PORT_NGINX 是否已被 IS_SUB/IS_ARGO 分支读入）
   if [ -s "${WORK_DIR}/nginx.conf" ]; then
-    [ -z "$PORT_NGINX" ] && PORT_NGINX=$(awk '/listen/{print $2; exit}' ${WORK_DIR}/nginx.conf)
+    [ -z "$PORT_NGINX" ] && PORT_NGINX=$(nginx_listen_port)
     # 现有 nginx.conf 已含本地 WS 反代时强制按 is_argo 重建，
     # 避免 IS_ARGO 标志缺失/失效时导出配置丢失 WS 反代（端口变化后必须跟随）
     local _ARGO_BAK="${IS_ARGO-}"
@@ -4168,8 +4168,20 @@ sync_firewall_rules() {
         append_unique_port EXPOSED_TCP_PORTS "$PORT"
         ;;
       *tsubasa_inbounds.json )
-        append_unique_port EXPOSED_UDP_PORTS "$PORT"
-        grep -qE '"transport"[[:space:]]*:[[:space:]]*"(faketcp|auto)"' "$FILE" && append_unique_port EXPOSED_TCP_PORTS "$PORT"
+        local _TB_RANGE _TB_LO _TB_HI _TB_P _TB_HAS_TCP=false
+        grep -qE '"transport"[[:space:]]*:[[:space:]]*"(faketcp|auto)"' "$FILE" && _TB_HAS_TCP=true
+        _TB_RANGE=$(sed -n 's/.*"port_range"[[:space:]]*:[[:space:]]*"\([0-9]\+-[0-9]\+\)".*/\1/p' "$FILE" | head -n1)
+        if [[ "$_TB_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] && [ $(( BASH_REMATCH[2] - BASH_REMATCH[1] )) -le 64 ]; then
+          _TB_LO=${BASH_REMATCH[1]}
+          _TB_HI=${BASH_REMATCH[2]}
+          for (( _TB_P=_TB_LO; _TB_P<=_TB_HI; _TB_P++ )); do
+            append_unique_port EXPOSED_UDP_PORTS "$_TB_P"
+            [ "$_TB_HAS_TCP" = true ] && append_unique_port EXPOSED_TCP_PORTS "$_TB_P"
+          done
+        else
+          append_unique_port EXPOSED_UDP_PORTS "$PORT"
+          [ "$_TB_HAS_TCP" = true ] && append_unique_port EXPOSED_TCP_PORTS "$PORT"
+        fi
         ;;
       * )
         append_unique_port EXPOSED_TCP_PORTS "$PORT"
@@ -4297,7 +4309,7 @@ sync_firewall_rules() {
 }
 export_argo_json_file() {
   local FILE_PATH=$1
-  [[ -z "$PORT_NGINX" && -s ${WORK_DIR}/nginx.conf ]] && PORT_NGINX=$(awk '/listen/{print $2; exit}' ${WORK_DIR}/nginx.conf)
+  [[ -z "$PORT_NGINX" && -s ${WORK_DIR}/nginx.conf ]] && PORT_NGINX=$(nginx_listen_port)
   [ ! -s $FILE_PATH/tunnel.json ] && echo $ARGO_JSON > $FILE_PATH/tunnel.json
   [ ! -s $FILE_PATH/tunnel.yml ] && cat > $FILE_PATH/tunnel.yml << EOF
 tunnel: $(awk -F '"' '{print $12}' <<< "$ARGO_JSON")
@@ -5886,13 +5898,34 @@ EOF
 EOF
   fi
 
-  # 生成 Tsubasa 配置
+  # 生成 Tsubasa 配置（支持原生 port_range 多端口探测与切换）
   CHECK_PROTOCOLS=$(asc "$CHECK_PROTOCOLS" ++)
   if [[ "${INSTALL_PROTOCOLS[@]}" =~ "$CHECK_PROTOCOLS" ]]; then
     [ -z "$PORT_TSUBASA" ] && PORT_TSUBASA=$[START_PORT+$(awk -v target=$CHECK_PROTOCOLS '{ for(i=1; i<=NF; i++) if($i == target) { print i-1; break } }' <<< "${INSTALL_PROTOCOLS[*]}")]
     NODE_NAME[24]=${NODE_NAME[24]:-"$NODE_NAME_CONFIRM"} && UUID[24]=${UUID[24]:-"$UUID_CONFIRM"}
-    local TSUBASA_TRANSPORT_VAL=${TSUBASA_TRANSPORT:-udp}
-    local TSUBASA_FEC_VAL=${TSUBASA_FEC:-true}
+    local TSUBASA_TRANSPORT_VAL=${TSUBASA_TRANSPORT:-${TSUBASA_TRANSPORT_CONF:-udp}}
+    local TSUBASA_FEC_VAL=${TSUBASA_FEC:-${TSUBASA_FEC_CONF:-true}}
+    local TSUBASA_RANGE_RAW="${TSUBASA_PORT_RANGE:-${TSUBASA_PORT_RANGE_CONF:-auto}}"
+    TSUBASA_RANGE_RAW="${TSUBASA_RANGE_RAW//:/-}"
+    local TSUBASA_PORT_RANGE_VAL=''
+    case "${TSUBASA_RANGE_RAW,,}" in
+      off|none|false|0 )
+        TSUBASA_PORT_RANGE_VAL=''
+        ;;
+      ''|auto )
+        if [ "$PORT_TSUBASA" -le 65528 ] 2>/dev/null; then
+          TSUBASA_PORT_RANGE_VAL="${PORT_TSUBASA}-$((PORT_TSUBASA + 7))"
+        fi
+        ;;
+      * )
+        if [[ "$TSUBASA_RANGE_RAW" =~ ^([0-9]+)-([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[2]}" -le 65535 ]; then
+          PORT_TSUBASA="${BASH_REMATCH[1]}"
+          TSUBASA_PORT_RANGE_VAL="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+        fi
+        ;;
+    esac
+    local TSUBASA_PORT_RANGE_JSON=''
+    [ -n "$TSUBASA_PORT_RANGE_VAL" ] && TSUBASA_PORT_RANGE_JSON=$'\n            "port_range":"'"${TSUBASA_PORT_RANGE_VAL}"$'",'
 
     cat > ${WORK_DIR}/conf/24_${NODE_TAG[13]}_inbounds.json << EOF
 {
@@ -5901,7 +5934,7 @@ EOF
             "type":"tsubasa",
             "tag":"${NODE_NAME[24]} ${NODE_TAG[13]}",
             "listen":"::",
-            "listen_port":$PORT_TSUBASA,
+            "listen_port":$PORT_TSUBASA,${TSUBASA_PORT_RANGE_JSON}
             "password":"${UUID[24]}",
             "transport":"${TSUBASA_TRANSPORT_VAL}",
             "fec":${TSUBASA_FEC_VAL},
@@ -6176,7 +6209,7 @@ EOF
 
 # 获取原有各协议的参数，先清空所有的 key-value
 fetch_nodes_value() {
-  unset NODE_NAME PORT_XTLS_REALITY UUID TLS_SERVER REALITY_PRIVATE REALITY_PUBLIC PORT_HYSTERIA2 HY2_REALM_ID IS_HY2_REALM IS_HY2_IGNORE PORT_TUIC TUIC_PASSWORD TUIC_CONGESTION_CONTROL PORT_SHADOWTLS SHADOWTLS_PASSWORD SHADOWSOCKS_METHOD PORT_SHADOWSOCKS PORT_TROJAN TROJAN_PASSWORD PORT_VMESS_WS VMESS_WS_PATH WS_SERVER_IP WS_SERVER_IP_SHOW VMESS_HOST_DOMAIN CDN CDN_PORT PORT_VLESS_WS VLESS_WS_PATH VLESS_HOST_DOMAIN PORT_H2_REALITY PORT_GRPC_REALITY PORT_ANYTLS PORT_NAIVE PORT_SNELL PORT_TSUBASA TSUBASA_TRANSPORT_CONF TSUBASA_FEC_CONF SELF_SIGNED_FINGERPRINT_SHA256 SELF_SIGNED_FINGERPRINT_BASE64 IS_XTLS_MULTIPLEX
+  unset NODE_NAME PORT_XTLS_REALITY UUID TLS_SERVER REALITY_PRIVATE REALITY_PUBLIC PORT_HYSTERIA2 HY2_REALM_ID IS_HY2_REALM IS_HY2_IGNORE PORT_TUIC TUIC_PASSWORD TUIC_CONGESTION_CONTROL PORT_SHADOWTLS SHADOWTLS_PASSWORD SHADOWSOCKS_METHOD PORT_SHADOWSOCKS PORT_TROJAN TROJAN_PASSWORD PORT_VMESS_WS VMESS_WS_PATH WS_SERVER_IP WS_SERVER_IP_SHOW VMESS_HOST_DOMAIN CDN CDN_PORT PORT_VLESS_WS VLESS_WS_PATH VLESS_HOST_DOMAIN PORT_H2_REALITY PORT_GRPC_REALITY PORT_ANYTLS PORT_NAIVE PORT_SNELL PORT_TSUBASA TSUBASA_TRANSPORT_CONF TSUBASA_FEC_CONF TSUBASA_PORT_RANGE_CONF SELF_SIGNED_FINGERPRINT_SHA256 SELF_SIGNED_FINGERPRINT_BASE64 IS_XTLS_MULTIPLEX
 
   # 获取公共数据
   ls ${WORK_DIR}/conf/*-ws*inbounds.json >/dev/null 2>&1 && SERVER_IP=$(awk -F '"' '/"WS_SERVER_IP_SHOW"/{print $4; exit}' ${WORK_DIR}/conf/*-ws*inbounds.json) || SERVER_IP=$([ -s ${WORK_DIR}/list ] && grep -A1 '"tag"' ${WORK_DIR}/list | sed -E '/-ws(-tls)*",$/{N;d}' | awk -F '"' '/"server"/{count++; if (count == 1) {print $4; exit}}')
@@ -6271,7 +6304,7 @@ fetch_nodes_value() {
   [ -s ${WORK_DIR}/conf/*_${NODE_TAG[12]}_inbounds.json ] && local JSON=$(cat ${WORK_DIR}/conf/*_${NODE_TAG[12]}_inbounds.json) && NODE_NAME[23]=$(sed -n "s/.*\"tag\":\"\(.*\) ${NODE_TAG[12]}.*/\1/p" <<< "$JSON") && PORT_SNELL=$(sed -n 's/.*"listen_port":\([0-9]\+\),/\1/gp' <<< "$JSON") && UUID[23]=$(sed -n 's/.*"psk"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$JSON")
 
   # 获取 Tsubasa key-value
-  [ -s ${WORK_DIR}/conf/*_${NODE_TAG[13]}_inbounds.json ] && local JSON=$(cat ${WORK_DIR}/conf/*_${NODE_TAG[13]}_inbounds.json) && NODE_NAME[24]=$(sed -n "s/.*\"tag\":\"\(.*\) ${NODE_TAG[13]}.*/\1/p" <<< "$JSON") && PORT_TSUBASA=$(sed -n 's/.*"listen_port":\([0-9]\+\),/\1/gp' <<< "$JSON") && UUID[24]=$(sed -n 's/.*"password"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$JSON") && TSUBASA_TRANSPORT_CONF=$(sed -n 's/.*"transport"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$JSON") && TSUBASA_FEC_CONF=$(sed -n 's/.*"fec"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' <<< "$JSON")
+  [ -s ${WORK_DIR}/conf/*_${NODE_TAG[13]}_inbounds.json ] && local JSON=$(cat ${WORK_DIR}/conf/*_${NODE_TAG[13]}_inbounds.json) && NODE_NAME[24]=$(sed -n "s/.*\"tag\":\"\(.*\) ${NODE_TAG[13]}.*/\1/p" <<< "$JSON") && PORT_TSUBASA=$(sed -n 's/.*"listen_port":\([0-9]\+\),/\1/gp' <<< "$JSON") && UUID[24]=$(sed -n 's/.*"password"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$JSON") && TSUBASA_TRANSPORT_CONF=$(sed -n 's/.*"transport"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$JSON") && TSUBASA_FEC_CONF=$(sed -n 's/.*"fec"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' <<< "$JSON") && TSUBASA_PORT_RANGE_CONF=$(sed -n 's/.*"port_range"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$JSON")
 
 }
 
@@ -6762,11 +6795,18 @@ export_list() {
   local TSUBASA_SUB_TRANSPORT=${TSUBASA_TRANSPORT_CONF:-${TSUBASA_TRANSPORT:-udp}}
   local TSUBASA_SUB_LOOK=${TSUBASA_LOOK:-quic}
   local TSUBASA_SUB_FEC=${TSUBASA_FEC_CONF:-${TSUBASA_FEC:-true}}
+  local TSUBASA_SUB_PATHS=${TSUBASA_PATHS:-4}
+  local TSUBASA_CLASH_PATHS='' TSUBASA_URI_PATHS='' TSUBASA_SB_PATHS=''
+  if [[ "$TSUBASA_SUB_PATHS" =~ ^[0-9]+$ ]] && [ "$TSUBASA_SUB_PATHS" -gt 1 ]; then
+    TSUBASA_CLASH_PATHS=", paths: ${TSUBASA_SUB_PATHS}"
+    TSUBASA_URI_PATHS="&paths=${TSUBASA_SUB_PATHS}"
+    TSUBASA_SB_PATHS=", \"paths\": ${TSUBASA_SUB_PATHS}"
+  fi
   local TSUBASA_FEC_INT=1
   [ "$TSUBASA_SUB_FEC" = 'false' ] && TSUBASA_FEC_INT=0
   local TSUBASA_SCHEME='tsubasa'
 
-  [ -n "$PORT_TSUBASA" ] && local CLASH_TSUBASA="- {name: \"${NODE_NAME[24]} ${NODE_TAG[13]}\", type: tsubasa, server: ${SERVER_IP}, port: ${PORT_TSUBASA}, password: \"${UUID[24]}\", transport: ${TSUBASA_SUB_TRANSPORT}, look: ${TSUBASA_SUB_LOOK}, sni: \"${TLS_SERVER}\", fec: ${TSUBASA_SUB_FEC}, udp: true }" &&
+  [ -n "$PORT_TSUBASA" ] && local CLASH_TSUBASA="- {name: \"${NODE_NAME[24]} ${NODE_TAG[13]}\", type: tsubasa, server: ${SERVER_IP}, port: ${PORT_TSUBASA}, password: \"${UUID[24]}\", transport: ${TSUBASA_SUB_TRANSPORT}, look: ${TSUBASA_SUB_LOOK}, sni: \"${TLS_SERVER}\", fec: ${TSUBASA_SUB_FEC}${TSUBASA_CLASH_PATHS}, udp: true }" &&
   local CLASH_SUBSCRIBE+="
   $CLASH_TSUBASA
 "
@@ -6928,7 +6968,7 @@ snell://$(echo -n "chacha20-ietf-poly1305:${UUID[23]}@${SERVER_IP_1}:${PORT_SNEL
 "
 
   [ -n "$PORT_TSUBASA" ] && local SHADOWROCKET_SUBSCRIBE+="
-${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBASA_SUB_TRANSPORT}&look=${TSUBASA_SUB_LOOK}&sni=${TLS_SERVER}&fec=${TSUBASA_FEC_INT}#${NODE_NAME[24]// /%20}%20${NODE_TAG[13]}
+${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBASA_SUB_TRANSPORT}&look=${TSUBASA_SUB_LOOK}&sni=${TLS_SERVER}&fec=${TSUBASA_FEC_INT}${TSUBASA_URI_PATHS}#${NODE_NAME[24]// /%20}%20${NODE_TAG[13]}
 "
   local SB_SHADOWROCKET_SORTED=$(_sb_reorder_chunks "$SHADOWROCKET_SUBSCRIBE" shadowrocket)
   echo -n "$SB_SHADOWROCKET_SORTED" | sed -E '/^[ ]*#|^--/d; /^$/d' | base64 -w0 > ${SUB_OUT_DIR}/shadowrocket
@@ -7029,7 +7069,7 @@ v2rayn://snell/$(echo -n "{\"ConfigType\":13,\"CoreType\":24,\"ConfigVersion\":4
 
   [ -n "$PORT_TSUBASA" ] && local V2RAYN_SUBSCRIBE+="
 ----------------------------
-${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBASA_SUB_TRANSPORT}&look=${TSUBASA_SUB_LOOK}&sni=${TLS_SERVER}&fec=${TSUBASA_FEC_INT}#${NODE_NAME[24]// /%20}%20${NODE_TAG[13]}"
+${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBASA_SUB_TRANSPORT}&look=${TSUBASA_SUB_LOOK}&sni=${TLS_SERVER}&fec=${TSUBASA_FEC_INT}${TSUBASA_URI_PATHS}#${NODE_NAME[24]// /%20}%20${NODE_TAG[13]}"
 
   local SB_V2RAYN_SORTED=$(_sb_reorder_chunks "$V2RAYN_SUBSCRIBE" v2rayn)
   echo -n "$SB_V2RAYN_SORTED" | sed -E '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/d; /^[ ]*#|^[ ]+|^\{|^\}/d; /^$/d' | base64 -w0 > ${SUB_OUT_DIR}/v2rayn
@@ -7133,7 +7173,7 @@ snell://${UUID[23]}@${SERVER_IP_1}:${PORT_SNELL}?version=6&mode=default&reuse=1#
 
   [ -n "$PORT_TSUBASA" ] && local THRONE_SUBSCRIBE+="
 ----------------------------
-${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBASA_SUB_TRANSPORT}&look=${TSUBASA_SUB_LOOK}&sni=${TLS_SERVER}&fec=${TSUBASA_FEC_INT}#${NODE_NAME[24]// /%20}%20${NODE_TAG[13]}"
+${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBASA_SUB_TRANSPORT}&look=${TSUBASA_SUB_LOOK}&sni=${TLS_SERVER}&fec=${TSUBASA_FEC_INT}${TSUBASA_URI_PATHS}#${NODE_NAME[24]// /%20}%20${NODE_TAG[13]}"
 
   local SB_THRONE_SORTED=$(_sb_reorder_chunks "$THRONE_SUBSCRIBE" throne)
   echo -n "$SB_THRONE_SORTED" | sed -E '/^[ ]*#|^--/d; /^$/d' | base64 -w0 > ${SUB_OUT_DIR}/throne
@@ -7239,7 +7279,7 @@ ${TSUBASA_SCHEME}://${UUID[24]}@${SERVER_IP_1}:${PORT_TSUBASA}?transport=${TSUBA
   SB_NODE_CHUNK[12]="\"${NODE_NAME[23]} ${NODE_TAG[12]}\","
 
   [ -n "$PORT_TSUBASA" ] &&
-  SB_OUTBOUND_CHUNK[13]=" { \"type\": \"tsubasa\", \"tag\": \"${NODE_NAME[24]} ${NODE_TAG[13]}\", \"server\":\"${SERVER_IP}\", \"server_port\": ${PORT_TSUBASA}, \"password\": \"${UUID[24]}\", \"transport\": \"${TSUBASA_SUB_TRANSPORT}\", \"look\": \"${TSUBASA_SUB_LOOK}\", \"sni\": \"${TLS_SERVER}\", \"fec\": ${TSUBASA_SUB_FEC} }," &&
+  SB_OUTBOUND_CHUNK[13]=" { \"type\": \"tsubasa\", \"tag\": \"${NODE_NAME[24]} ${NODE_TAG[13]}\", \"server\":\"${SERVER_IP}\", \"server_port\": ${PORT_TSUBASA}, \"password\": \"${UUID[24]}\", \"transport\": \"${TSUBASA_SUB_TRANSPORT}\", \"look\": \"${TSUBASA_SUB_LOOK}\", \"sni\": \"${TLS_SERVER}\", \"fec\": ${TSUBASA_SUB_FEC}${TSUBASA_SB_PATHS} }," &&
   SB_NODE_CHUNK[13]="\"${NODE_NAME[24]} ${NODE_TAG[13]}\","
 
   # 按真实监听端口顺序拼装 sing-box outbound 与节点列表，保持三格式同步移动
