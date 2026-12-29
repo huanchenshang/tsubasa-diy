@@ -97,7 +97,7 @@ func (s *EmbedServer) Start(ctx context.Context) error {
 		for i, u := range s.cfg.Users {
 			passwords[i] = u.Password
 		}
-		psks := crypto.DerivePSKs(passwords)
+		psks := crypto.DerivePSKs(passwords...)
 		for i, u := range s.cfg.Users {
 			peers = append(peers, Peer{
 				Name: u.Name,
@@ -119,9 +119,9 @@ func (s *EmbedServer) Start(ctx context.Context) error {
 	rcfg := Config{
 		PSK:        psk,
 		Peers:      peers,
-		Win:        sizing.Window{Min: 64, Max: 1380},
+		Win:        sizing.Window{},
 		MaxWire:    1380,
-		Policy:     sizing.PolicyPad,
+		Policy:     sizing.Auto,
 		Idle:       s.cfg.Idle,
 		FEC:        FECConfig{Enabled: s.cfg.FEC},
 		Transport:  s.cfg.Transport,
@@ -276,9 +276,9 @@ func (c *EmbedClient) ensureStarted() error {
 
 	rcfg := Config{
 		PSK:        crypto.DerivePSK(c.cfg.Password),
-		Win:        sizing.Window{Min: 64, Max: c.cfg.MaxWire},
+		Win:        sizing.Window{},
 		MaxWire:    c.cfg.MaxWire,
-		Policy:     sizing.PolicyPad,
+		Policy:     sizing.Auto,
 		FEC:        FECConfig{Enabled: c.cfg.FEC},
 		Obfs:       c.cfg.Obfs,
 		ObfsPrefix: c.cfg.ObfsPrefix,

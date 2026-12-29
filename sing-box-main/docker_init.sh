@@ -151,7 +151,7 @@ export_subscriptions() {
   $CLASH_TSUBASA
 "
 
-  echo -n "${CLASH_SUBSCRIBE}" | sed -E '/^[ ]*#|^--/d' | sed '/^$/d' > ${WORK_DIR}/subscribe/proxies
+  printf '%s\n' "${CLASH_SUBSCRIBE}" | sed -E '/^[ ]*#|^--/d' | sed '/^$/d' > ${WORK_DIR}/subscribe/proxies
 
   # 终端展示用：naive 节点 ca 含 \r\n 字面量，info() 的 echo -e 会把它解释成真实换行导致证书多行展开，
   # 展示前再转义一层，使终端显示与订阅文件一致的单行 \r\n 字面量
@@ -160,9 +160,12 @@ export_subscriptions() {
 
   # 生成 clash 订阅配置文件
   # 模板: 使用 proxy providers
-  local TPL_CLASH
+  local TPL_CLASH PROXIES_VER='' _P_HASH=''
   TPL_CLASH=$(get_subscribe_template clash) || { warning " 获取 clash 模板失败"; return 1; }
-  echo "$TPL_CLASH" | sed "s#NODE_NAME#${NODE_NAME}#g; s#PROXY_PROVIDERS_URL#https://${ARGO_DOMAIN}/${UUID}/proxies#" > ${WORK_DIR}/subscribe/clash
+  [ -s "${WORK_DIR}/subscribe/proxies" ] && _P_HASH=$(md5sum "${WORK_DIR}/subscribe/proxies" 2>/dev/null | awk '{print substr($1,1,8)}')
+  [ -n "$_P_HASH" ] && PROXIES_VER="?v=${_P_HASH}"
+  local CLASH_PROVIDER_NAME=$(printf '%s' "${NODE_NAME:-sing-box}" | sed 's/[&#\\]/\\&/g')
+  echo "$TPL_CLASH" | sed "s#NODE_NAME#${CLASH_PROVIDER_NAME}#g; s#PROXY_PROVIDERS_URL#https://${ARGO_DOMAIN}/${UUID}/proxies${PROXIES_VER}#" > ${WORK_DIR}/subscribe/clash
 
   # 生成 ShadowRocket 订阅配置文件
   [ "${XTLS_REALITY}" = 'true' ] && local SHADOWROCKET_SUBSCRIBE+="

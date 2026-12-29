@@ -22,6 +22,8 @@ NODE_TAG=("xtls-reality" "hysteria2" "tuic" "ShadowTLS" "shadowsocks" "trojan" "
 CONSECUTIVE_PORTS=${#PROTOCOL_LIST[@]}
 CDN_DOMAIN=("openai.com" "staticdelivery.nexusmods.com" "www.shopify.com" "cdn.204910.best" "xin.usfox.qzz.io" "saas.sin.fan" "nrt.xxxxxxxx.nyc.mn" "cf.877771.xyz" "nrtcfdns.zone.id" "cloudflare-ip.mofashi.ltd" "cfyx.aliyun.20237737.xyz")
 SUBSCRIBE_TEMPLATE="https://raw.githubusercontent.com/fscarmen/client_template/main"
+SING_BOX_REPO="${SING_BOX_REPO:-huanchenshang/tsubasa-diy}"
+SING_BOX_RELEASE_TAG="${SING_BOX_RELEASE_TAG:-tsubasa-latest}"
 IP_API_NODES=('https://ip.cloudflare.now.cc' 'https://ip.cloudflare.nyc.mn')
 FINGER_PRINT='chrome'
 STEP_NUM=0      # 当前步骤编号（安装流程中动态递增）
@@ -822,8 +824,14 @@ change_config() {
   # 优选 CDN
   ls ${WORK_DIR}/conf/*-ws*inbounds.json >/dev/null 2>&1 && local CDN_NOW=$(awk -F '"' '/"CDN"/{print $4; exit}' ${WORK_DIR}/conf/*-ws*inbounds.json) && MENU_IDX+=(128) && MENU_KEY+=(cdn) && MENU_VAL+=("$CDN_NOW")
 
-  # Reality SNI
-  ls ${WORK_DIR}/conf/*reality_inbounds.json >/dev/null 2>&1 && local SNI_NOW=$(awk 'match($0, /"server_name"[[:space:]]*:[[:space:]]*"[^"]+"/){gsub(/.*: *"/,""); gsub(/".*/,""); print; exit}' ${WORK_DIR}/conf/*reality_inbounds.json) && MENU_IDX+=(129) && MENU_KEY+=(sni) && MENU_VAL+=("$SNI_NOW")
+  # Reality / Tsubasa SNI
+  local SNI_NOW=''
+  if ls ${WORK_DIR}/conf/*reality_inbounds.json >/dev/null 2>&1; then
+    SNI_NOW=$(awk 'match($0, /"server_name"[[:space:]]*:[[:space:]]*"[^"]+"/){gsub(/.*: *"/,""); gsub(/".*/,""); print; exit}' ${WORK_DIR}/conf/*reality_inbounds.json)
+  elif ls ${WORK_DIR}/conf/*tsubasa_inbounds.json >/dev/null 2>&1; then
+    SNI_NOW=$(awk -F '"' '/"look_site"/{sub(/:[0-9]+$/, "", $4); print $4; exit}' ${WORK_DIR}/conf/*tsubasa_inbounds.json)
+  fi
+  [ -n "$SNI_NOW" ] && MENU_IDX+=(129) && MENU_KEY+=(sni) && MENU_VAL+=("$SNI_NOW")
 
   # 监听端口
   local PORTS_NOW=$(awk -F ':|,' '/"listen_port"/{print $2}' ${WORK_DIR}/conf/*_inbounds.json 2>/dev/null)
@@ -1335,7 +1343,10 @@ change_config() {
     # 同时更新 subscribe/list 等文本文件中可能出现的裸 IP
     find ${WORK_DIR}/subscribe -type f 2>/dev/null | xargs -P 50 sed -i "s|${OLD}|${NEW_VAL}|g" 2>/dev/null
   else
-    find ${WORK_DIR} -type f | xargs -P 50 sed -i "s|${OLD}|${NEW_VAL}|g" 2>/dev/null
+    find ${WORK_DIR}/conf ${WORK_DIR}/subscribe -type f 2>/dev/null | xargs -r -P 50 sed -i "s|${OLD}|${NEW_VAL}|g" 2>/dev/null
+    for _TXT_FILE in "${WORK_DIR}/nginx.conf" "${WORK_DIR}/list"; do
+      [ -s "$_TXT_FILE" ] && sed -i "s|${OLD}|${NEW_VAL}|g" "$_TXT_FILE" 2>/dev/null
+    done
     [[ ! "$KEY" =~ ^(fingerprint)$ ]] && cmd_systemctl reload sing-box
   fi
   export_list
@@ -2557,15 +2568,23 @@ check_install() {
     {
       if [ -n "$SING_BOX_BINARY_PATH" ] && [ -s "$SING_BOX_BINARY_PATH" ]; then
         cp -f "$SING_BOX_BINARY_PATH" "$TEMP_DIR/sing-box" && chmod +x "$TEMP_DIR/sing-box"
-      elif [ -n "$SING_BOX_BINARY_URL" ]; then
-        case "$SING_BOX_BINARY_URL" in
+      elif [ -n "$SING_BOX_BINARY_URL" ] || [ -n "$SING_BOX_REPO" ]; then
+        local RESOLVED_SB_URL=""
+        if [ -n "$SING_BOX_BINARY_URL" ]; then
+          RESOLVED_SB_URL="${SING_BOX_BINARY_URL//\{ARCH\}/$SING_BOX_ARCH}"
+          [[ "$RESOLVED_SB_URL" == https://github.com/* ]] && [ -n "$GH_PROXY" ] && RESOLVED_SB_URL="${GH_PROXY}${RESOLVED_SB_URL}"
+        else
+          local SB_TAG="${SING_BOX_RELEASE_TAG:-tsubasa-latest}"
+          RESOLVED_SB_URL="${GH_PROXY}https://github.com/${SING_BOX_REPO}/releases/download/${SB_TAG}/sing-box-linux-${SING_BOX_ARCH}"
+        fi
+        case "$RESOLVED_SB_URL" in
           *.tar.gz|*.tgz )
-            wget --no-check-certificate --continue --tries=2 --timeout=15 "$SING_BOX_BINARY_URL" -qO- | tar xz -C $TEMP_DIR 2>/dev/null
+            wget --no-check-certificate --continue --tries=2 --timeout=15 "$RESOLVED_SB_URL" -qO- | tar xz -C $TEMP_DIR 2>/dev/null
             local CUSTOM_SB_BIN=$(find "$TEMP_DIR" -maxdepth 3 -type f -name 'sing-box' | head -n 1)
             [ -s "$CUSTOM_SB_BIN" ] && mv -f "$CUSTOM_SB_BIN" "$TEMP_DIR/sing-box" && chmod +x "$TEMP_DIR/sing-box"
             ;;
           * )
-            wget --no-check-certificate --continue --tries=2 --timeout=15 -qO "$TEMP_DIR/sing-box" "$SING_BOX_BINARY_URL" 2>/dev/null && chmod +x "$TEMP_DIR/sing-box"
+            wget --no-check-certificate --continue --tries=2 --timeout=15 -qO "$TEMP_DIR/sing-box" "$RESOLVED_SB_URL" 2>/dev/null && chmod +x "$TEMP_DIR/sing-box"
             ;;
         esac
       else
@@ -6231,7 +6250,7 @@ fetch_nodes_value() {
   # 获取 vmess + ws key-value
   [ -s ${WORK_DIR}/conf/*_${NODE_TAG[6]}_inbounds.json ] && local JSON=$(cat ${WORK_DIR}/conf/*_${NODE_TAG[6]}_inbounds.json) && NODE_NAME[17]=$(sed -n "s/.*\"tag\":\"\(.*\) ${NODE_TAG[6]}.*/\1/p" <<< "$JSON") && PORT_VMESS_WS=$(sed -n 's/.*"listen_port":\([0-9]\+\),/\1/gp' <<< "$JSON") && UUID[17]=$(awk -F '"' '/"uuid"/{print $4}' <<< "$JSON") && VMESS_WS_PATH=$(sed -n 's#.*"path":"/\(.*\)",#\1#p' <<< "$JSON") && WS_SERVER_IP[17]=$(awk -F '"' '/"WS_SERVER_IP_SHOW"/{print $4}' <<< "$JSON") && CDN[17]=$(awk -F '"' '/"CDN"/{print $4}' <<< "$JSON") && CDN_PORT[17]=$(awk -F '"' '/"CDN_PORT"/{print $4}' <<< "$JSON") && [ "$IS_ARGO" = 'is_argo' ] && ARGO_DOMAIN=$(awk -F '"' '/"VMESS_HOST_DOMAIN"/{print $4}' <<< "$JSON") || VMESS_HOST_DOMAIN=$(awk -F '"' '/"VMESS_HOST_DOMAIN"/{print $4}' <<< "$JSON")
 #### vmess 从原来的 notls 改为 tls 才能通，这个判断保留至 2027年2月28日
-  [ -n "$PORT_VMESS_WS" ] && [ "$CDN_PORT[17]" = '80' ] && CDN_PORT[17]='443'
+  [ -n "$PORT_VMESS_WS" ] && [ "${CDN_PORT[17]}" = '80' ] && CDN_PORT[17]='443'
 
   # 获取 vless + ws + tls key-value
   [ -s ${WORK_DIR}/conf/*_${NODE_TAG[7]}_inbounds.json ] && local JSON=$(cat ${WORK_DIR}/conf/*_${NODE_TAG[7]}_inbounds.json) && NODE_NAME[18]=$(sed -n "s/.*\"tag\":\"\(.*\) ${NODE_TAG[7]}.*/\1/p" <<< "$JSON") && PORT_VLESS_WS=$(sed -n 's/.*"listen_port":\([0-9]\+\),/\1/gp' <<< "$JSON") && UUID[18]=$(awk -F '"' '/"uuid"/{print $4}' <<< "$JSON") && VLESS_WS_PATH=$(sed -n 's#.*"path":"/\(.*\)",#\1#p' <<< "$JSON") && WS_SERVER_IP[18]=$(awk -F '"' '/"WS_SERVER_IP_SHOW"/{print $4}' <<< "$JSON") && CDN[18]=$(awk -F '"' '/"CDN"/{print $4}' <<< "$JSON") && [ "$IS_ARGO" = 'is_argo' ] && CDN_PORT[18]=$(awk -F '"' '/"CDN_PORT"/{print $4}' <<< "$JSON") && ARGO_DOMAIN=$(awk -F '"' '/"server_name"/{print $4}' <<< "$JSON") || VLESS_HOST_DOMAIN=$(awk -F '"' '/"server_name"/{print $4}' <<< "$JSON")
@@ -6534,7 +6553,7 @@ export_list() {
       local -a sb_merged=()
       local sb_merge_i
       for ((sb_merge_i=0; sb_merge_i<${#chunks[@]}; sb_merge_i++)); do
-        if [[ "${chunks[sb_merge_i]}" == *naive* ]] && [[ "${chunks[sb_merge_i+1]:-}" == *naive* ]]; then
+        if { [[ "${chunks[sb_merge_i]}" == *"type: naive"* ]] && [[ "${chunks[sb_merge_i+1]:-}" == *"type: naive"* ]]; } || { [[ "${chunks[sb_merge_i]}" == *"naive"*http2* ]] && [[ "${chunks[sb_merge_i+1]:-}" == *"naive"*quic* ]]; }; then
           sb_merged+=("${chunks[sb_merge_i]}${chunks[sb_merge_i+1]}")
           sb_merge_i=$((sb_merge_i+1))
         else
@@ -6714,7 +6733,7 @@ export_list() {
   $CLASH_H2_REALITY
 "
 
-  [ -n "$PORT_GRPC_REALITY" ] && local CLASH_GRPC_REALITY="- {name: \"${NODE_NAME[20]} ${NODE_TAG[9]}\", type: vless, server: ${SERVER_IP}, port: ${PORT_GRPC_REALITY}, uuid: ${UUID[20]}, network: grpc, tls: true, udp: true, flow: , client-fingerprint: ${FINGER_PRINT}, servername: ${TLS_SERVER}, grpc-opts: {  grpc-service-name: \"grpc\" }, reality-opts: { public-key: ${REALITY_PUBLIC[20]}, short-id: \"\" }, smux: { enabled: true, protocol: 'h2mux', padding: true, max-connections: '8', min-streams: '16', statistic: true, only-tcp: false }, brutal-opts: { enabled: ${IS_BRUTAL}, up: '1000 Mbps', down: '1000 Mbps' } }" &&
+  [ -n "$PORT_GRPC_REALITY" ] && local CLASH_GRPC_REALITY="- {name: \"${NODE_NAME[20]} ${NODE_TAG[9]}\", type: vless, server: ${SERVER_IP}, port: ${PORT_GRPC_REALITY}, uuid: ${UUID[20]}, network: grpc, tls: true, udp: true, client-fingerprint: ${FINGER_PRINT}, servername: ${TLS_SERVER}, grpc-opts: {  grpc-service-name: \"grpc\" }, reality-opts: { public-key: ${REALITY_PUBLIC[20]}, short-id: \"\" }, smux: { enabled: true, protocol: 'h2mux', padding: true, max-connections: '8', min-streams: '16', statistic: true, only-tcp: false }, brutal-opts: { enabled: ${IS_BRUTAL}, up: '1000 Mbps', down: '1000 Mbps' } }" &&
   local CLASH_SUBSCRIBE+="
   $CLASH_GRPC_REALITY
 "
@@ -6754,12 +6773,20 @@ export_list() {
 
   # 排序结果同时供订阅文件与 list 展示复用，避免同一格式重复切块排序
   local SB_CLASH_SORTED=$(_sb_reorder_chunks "${CLASH_SUBSCRIBE#proxies:}" clash)
-  echo -n $'proxies:\n'"$SB_CLASH_SORTED" | sed -E '/^[ ]*#|^--/d; /^$/d' > ${SUB_OUT_DIR}/proxies
+  printf 'proxies:\n%s\n' "$SB_CLASH_SORTED" | sed -E '/^[ ]*#|^--/d; /^$/d' > ${SUB_OUT_DIR}/proxies
+
+  # 为 proxy-providers URL 追加内容哈希，确保节点增删后客户端刷新 /clash 立即拉取最新 /proxies
+  local PROXIES_VER=''
+  if [ "$IS_INSTALL" != 'dynamic_template' ] && [ -s "${SUB_OUT_DIR}/proxies" ]; then
+    local _P_HASH=$(md5sum "${SUB_OUT_DIR}/proxies" 2>/dev/null | awk '{print substr($1,1,8)}')
+    [ -n "$_P_HASH" ] && PROXIES_VER="?v=${_P_HASH}"
+  fi
+  local CLASH_PROVIDER_NAME=$(printf '%s' "${NODE_NAME_CONFIRM:-sing-box}" | sed 's/[&#\\]/\\&/g')
 
   # 后台生成 clash 订阅配置文件
   {
     # 模板1: 使用 proxy providers
-    cat ${SUB_TPL_SRC}/clash | sed "s#NODE_NAME#${NODE_NAME_CONFIRM}#g; s#PROXY_PROVIDERS_URL#$SUBSCRIBE_ADDRESS/${UUID_CONFIRM}/proxies#" > ${SUB_OUT_DIR}/clash
+    cat ${SUB_TPL_SRC}/clash | sed "s#NODE_NAME#${CLASH_PROVIDER_NAME}#g; s#PROXY_PROVIDERS_URL#${SUBSCRIBE_ADDRESS}/${UUID_CONFIRM}/proxies${PROXIES_VER}#" > ${SUB_OUT_DIR}/clash
 
     # 模板2: 不使用 proxy providers
     CLASH2_PORT=("$PORT_XTLS_REALITY" "$PORT_HYSTERIA2" "$PORT_TUIC" "$PORT_SHADOWTLS" "$PORT_SHADOWSOCKS" "$PORT_TROJAN" "$PORT_VMESS_WS" "$PORT_VLESS_WS" "$PORT_H2_REALITY" "$PORT_GRPC_REALITY" "$PORT_ANYTLS" "$PORT_NAIVE" "$PORT_SNELL" "$PORT_TSUBASA")
@@ -7434,10 +7461,12 @@ $(hint "⬆ Outbound (total):  $(format_traffic $OUT_SUM)")
 
 # 创建快捷方式
 create_shortcut() {
+  local _SB_RAW_HOST='raw.githubusercontent.com'
+  local _SB_SCRIPT_URL="https://${_SB_RAW_HOST}/${SING_BOX_REPO:-huanchenshang/tsubasa-diy}/main/sing-box-main/sing-box.sh"
   cat > ${WORK_DIR}/sb.sh << EOF
 #!/usr/bin/env bash
 
-bash <(wget --no-check-certificate -qO- https://raw.githubusercontent.com/fscarmen/sing-box/main/sing-box.sh) \$@
+bash <(wget --no-check-certificate -qO- ${_SB_SCRIPT_URL}) \$@
 EOF
   chmod +x ${WORK_DIR}/sb.sh
   ln -sf ${WORK_DIR}/sb.sh /usr/bin/sb
@@ -7977,19 +8006,28 @@ version() {
 
   # 升级 Sing-box
   if [ "${UPDATE[1],,}" = 'y' ]; then
-    # 先下到临时文件并校验完整性，避免中断产生坏包直接喂给 tar；失败自动重试（第 2 次起直连）
-    # 直接使用文件路径，仅保留 URL 切换变量、循环计数变量
+    # 先下到临时文件并校验完整性，避免中断产生坏包；失败自动重试（第 2 次起直连）
     local SB_UP_URL UP_TRY
     for UP_TRY in 1 2 3; do
-      rm -f "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH"
-      SB_UP_URL="${GH_PROXY}https://github.com/SagerNet/sing-box/releases/download/v${SB_ONLINE}/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz"
-      [ "$UP_TRY" -ge 2 ] && SB_UP_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_ONLINE}/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz"
-      wget --no-check-certificate --continue --tries=2 --timeout=10 -qO "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" "$SB_UP_URL" 2>/dev/null || { sleep 3; continue; }
-      [ -s "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" ] || { sleep 3; continue; }
-      tar xz -C "$TEMP_DIR" -f "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" "sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" 2>/dev/null || { sleep 3; continue; }
-      [ -s "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" ] || { sleep 3; continue; }
-      rm -f "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz"
-      break
+      rm -rf "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH"
+      if [ -n "$SING_BOX_REPO" ]; then
+        local SB_UP_TAG="${SING_BOX_RELEASE_TAG:-tsubasa-latest}"
+        mkdir -p "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH"
+        SB_UP_URL="${GH_PROXY}https://github.com/${SING_BOX_REPO}/releases/download/${SB_UP_TAG}/sing-box-linux-$SING_BOX_ARCH"
+        [ "$UP_TRY" -ge 2 ] && SB_UP_URL="https://github.com/${SING_BOX_REPO}/releases/download/${SB_UP_TAG}/sing-box-linux-$SING_BOX_ARCH"
+        wget --no-check-certificate --continue --tries=2 --timeout=15 -qO "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" "$SB_UP_URL" 2>/dev/null || { sleep 3; continue; }
+        chmod +x "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box"
+        [ -s "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" ] && break || { sleep 3; continue; }
+      else
+        SB_UP_URL="${GH_PROXY}https://github.com/SagerNet/sing-box/releases/download/v${SB_ONLINE}/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz"
+        [ "$UP_TRY" -ge 2 ] && SB_UP_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_ONLINE}/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz"
+        wget --no-check-certificate --continue --tries=2 --timeout=10 -qO "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" "$SB_UP_URL" 2>/dev/null || { sleep 3; continue; }
+        [ -s "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" ] || { sleep 3; continue; }
+        tar xz -C "$TEMP_DIR" -f "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz" "sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" 2>/dev/null || { sleep 3; continue; }
+        [ -s "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" ] || { sleep 3; continue; }
+        rm -f "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH.tar.gz"
+        break
+      fi
     done
 
     [ -s "$TEMP_DIR/sing-box-${SB_ONLINE}-linux-$SING_BOX_ARCH/sing-box" ] || error "\n $(text 42) \n"
